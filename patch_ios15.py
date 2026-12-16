@@ -96,6 +96,7 @@ struct ContinuousClock: Sendable {
             return Instant(uptimeNanoseconds: UInt64(max(0, Int64(uptimeNanoseconds) + delta)))
         }
         static func + (a: Instant, b: Duration) -> Instant { a.advanced(by: b) }
+        static func - (a: Instant, b: Duration) -> Instant { a.advanced(by: -b) }
         static func - (a: Instant, b: Instant) -> Duration { b.duration(to: a) }
         static func < (a: Instant, b: Instant) -> Bool { a.uptimeNanoseconds < b.uptimeNanoseconds }
     }
@@ -311,6 +312,29 @@ private struct CompatSheetDetents: UIViewControllerRepresentable {
 }
 #endif
 
+// OSAllocatedUnfairLock is iOS 16+; NSLock-backed shadow (same module wins).
+final class OSAllocatedUnfairLock<State>: @unchecked Sendable {
+    private let nsLock = NSLock()
+    private var state: State
+    init(initialState: State) { state = initialState }
+    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        nsLock.lock(); defer { nsLock.unlock() }
+        return try body(&state)
+    }
+    func withLockUnchecked<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        try withLock(body)
+    }
+}
+extension OSAllocatedUnfairLock where State == Void {
+    convenience init() { self.init(initialState: ()) }
+    func lock() { nsLock.lock() }
+    func unlock() { nsLock.unlock() }
+    func withLockUnchecked<R>(_ body: () throws -> R) rethrows -> R {
+        nsLock.lock(); defer { nsLock.unlock() }
+        return try body()
+    }
+}
+
 // Swift Regex is iOS 16+; NSRegularExpression stand-in for lyric parsers.
 struct CompatRegexMatch {
     let groups: [String]
@@ -344,8 +368,8 @@ extension View {
     func compatScrollContentBackground(_ visibility: CompatVisibility) -> some View { self }
     func compatScrollIndicators(_ visibility: CompatScrollIndicatorVisibility) -> some View { self }
     func compatScrollDismissesKeyboard(_ mode: CompatScrollDismissesKeyboardMode) -> some View { self }
-    func compatToolbarBackground(_ visibility: CompatVisibility, for bars: ToolbarPlacement...) -> some View { self }
-    func compatToolbarColorScheme(_ scheme: ColorScheme?, for bars: ToolbarPlacement...) -> some View { self }
+    func compatToolbarBackground(_ visibility: CompatVisibility, for bars: CompatToolbarPlacement...) -> some View { self }
+    func compatToolbarColorScheme(_ scheme: ColorScheme?, for bars: CompatToolbarPlacement...) -> some View { self }
     func compatMenuIndicator(_ visibility: CompatVisibility) -> some View { self }
     @ViewBuilder
     func compatPresentationDetents(_ detents: [CompatDetent]) -> some View {
@@ -381,6 +405,7 @@ extension View {
     }
 }
 
+enum CompatToolbarPlacement { case navigationBar, tabBar, bottomBar, automatic }
 enum CompatVisibility { case hidden, visible, automatic }
 enum CompatScrollIndicatorVisibility { case never, automatic, visible, hidden }
 enum CompatScrollDismissesKeyboardMode { case automatic, immediately, interactively, never }
@@ -607,6 +632,237 @@ patch_file(SRC / "Core/Decryption/LyricDecryption.swift", patch_lyric_decryption
 # TextField axis: is iOS 16+
 patch_file(SRC / "Features/Player/SongCommentsColumn.swift",
            lambda s: s.replace('text: $model.draft, axis: .vertical', 'text: $model.draft'))
+
+# ---------------------------------------------------------------- iOS 16 API batch (from CI annotations)
+# ShareLink image form: rename pass already rewrote String(localized:) inside.
+patch_file(SRC / "Features/Pages/ListeningReportShareCard.swift", lambda s: s.replace(
+    'ShareLink(item: picture, preview: SharePreview(compatLocalizedString("我的听歌报告 · \\(label)"), image: picture)) {',
+    'CompatShareLink(item: image) {'))
+# ImageRenderer multiline init form
+patch_file(SRC / "Features/Home/FlowingMixArtwork.swift",
+           lambda s: s.replace("let renderer = ImageRenderer(", "let renderer = CompatImageRenderer("))
+# LocalizationValue parameter -> String
+patch_file(SRC / "Features/Sync/SyncSettingsSection.swift",
+           lambda s: s.replace("done: String.LocalizationValue", "done: String"))
+# SpatialTapGesture (iOS 16) -> DragGesture minimumDistance 0 location
+patch_file(SRC / "Features/Player/NowPlayingView.swift", lambda s: s
+    .replace(".simultaneousGesture(SpatialTapGesture(coordinateSpace: .named(NowPlayingQualityControl.rowSpace)).onEnded { value in",
+             ".simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(NowPlayingQualityControl.rowSpace)).onEnded { value in")
+    .replace("qualityBadgeFrame.contains(value.location)", "qualityBadgeFrame.contains(value.startLocation)")
+    .replace("        .menuOrder(.fixed)\n", ""))
+# toolbarRole / toolbar(_:for:) / navigationSplitViewStyle / persistentSystemOverlays
+patch_file(SRC / "Features/Shared/AppNavigationBarBackground.swift", lambda s: s
+    .replace("            .toolbarRole(.navigationStack)\n", "")
+    .replace("            .toolbar(phoneLayout.isEnabled && !phoneLandscapeChrome ? .visible : .hidden, for: .navigationBar)\n",
+             "            .navigationBarHidden(!(phoneLayout.isEnabled && !phoneLandscapeChrome))\n"))
+patch_file(SRC / "Features/IOSMainWindow.swift",
+           lambda s: s.replace("content.navigationSplitViewStyle(.balanced)", "content"))
+patch_file(SRC / "Features/Shared/PhoneCoverFlow.swift",
+           lambda s: s.replace("                .persistentSystemOverlays(.hidden)\n", ""))
+# displayModeButtonItem.isHidden is iOS 16
+patch_file(SRC / "Features/Shared/MainColumnGeometry.swift",
+           lambda s: s.replace("        split.displayModeButtonItem.isHidden = true\n", ""))
+# Button.bold() is iOS 16
+patch_file(SRC / "Features/Pages/Plugins/PluginInterface.swift",
+           lambda s: s.replace("Button(finish) { session.complete() }.bold()",
+                               "Button(finish) { session.complete() }.font(.body.bold())"))
+# preferringMonochrome is iOS 16
+patch_file(SRC / "Features/LiquidGlassTabBarMotion.swift", lambda s: s
+    .replace("            .applying(UIImage.SymbolConfiguration.preferringMonochrome())\n", "")
+    .replace("            .applying(.preferringMonochrome())\n", ""))
+# AVAssetImageGenerator.image(at:) is iOS 16
+patch_file(SRC / "Features/Player/NowPlayingMotionCover.swift", lambda s: s.replace(
+    "guard let frame = try? await generator.image(at: .zero).image else { return nil }",
+    "guard let frame = try? generator.copyCGImage(at: .zero, actualTime: nil) else { return nil }"))
+# URL.appending(path:directoryHint:) is iOS 16
+def patch_appending(s: str) -> str:
+    s = re.sub(r"\.appending\(\s*path:\s*(\"[^\"]*\"),\s*directoryHint: \.(?:isDirectory|notDirectory)\s*\)",
+               r".appendingPathComponent(\1)", s)
+    assert "directoryHint" not in s, "appending(path:) remains"
+    return s
+patch_file(SRC / "Core/Player/AutoMix/AutoMixAudioAnalyzer.swift", patch_appending)
+
+# ToolbarContentBuilder buildIf is iOS 16: move condition inside ToolbarItem.
+def toolbar_if(path, old, new):
+    def fn(s):
+        assert old in s, f"toolbar-if pattern not found in {path}"
+        return s.replace(old, new)
+    patch_file(path, fn)
+
+toolbar_if(SRC / "Features/Player/PlaybackSourcePicker.swift",
+    """                if hasCustomSources {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { search.start() } label: { Label("查询其余", systemImage: "magnifyingglass") }
+                            .disabled(search.isSearching || !search.hasUnasked)
+                            .help("查询还没有结果的自定义音源，每个平台查到可用音质即停")
+                    }
+                }""",
+    """                ToolbarItem(placement: .primaryAction) {
+                    if hasCustomSources {
+                        Button { search.start() } label: { Label("查询其余", systemImage: "magnifyingglass") }
+                            .disabled(search.isSearching || !search.hasUnasked)
+                            .help("查询还没有结果的自定义音源，每个平台查到可用音质即停")
+                    }
+                }""")
+toolbar_if(SRC / "Features/Pages/LibraryView.swift",
+    """            if isPhone {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
+            }""",
+    """            ToolbarItem(placement: .primaryAction) {
+                if isPhone {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
+            }""")
+toolbar_if(SRC / "Features/Pages/DownloadedMusicView.swift",
+    """            if !trackLayout.usesPanel || isSelecting {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(isSelecting ? compatLocalizedString("完成") : compatLocalizedString("选择")) {
+                        selectedIDs = []
+                        isSelecting.toggle()
+                    }
+                    .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
+                    .accessibilityIdentifier("select-downloads")
+                }
+            }""",
+    """            ToolbarItem(placement: .primaryAction) {
+                if !trackLayout.usesPanel || isSelecting {
+                    Button(isSelecting ? compatLocalizedString("完成") : compatLocalizedString("选择")) {
+                        selectedIDs = []
+                        isSelecting.toggle()
+                    }
+                    .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
+                    .accessibilityIdentifier("select-downloads")
+                }
+            }""")
+toolbar_if(SRC / "Features/Detail/AlbumDetailView.swift",
+    """            if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("重试")
+                        .help("重试")
+                }
+            }""",
+    """            ToolbarItem(placement: .primaryAction) {
+                if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
+                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("重试")
+                        .help("重试")
+                }
+            }""")
+toolbar_if(SRC / "Features/Shared/AppNavigationBarBackground.swift",
+    """            .toolbar {
+                if drawsTitle {
+                    ToolbarItem(placement: .principal) {
+                        Text(title)
+                            .font(.headline)
+                            .opacity(mainTitleHidden ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.2), value: mainTitleHidden)
+                            .accessibilityHidden(!mainTitleHidden)
+                    }
+                }
+            }""",
+    """            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    if drawsTitle {
+                        Text(title)
+                            .font(.headline)
+                            .opacity(mainTitleHidden ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.2), value: mainTitleHidden)
+                            .accessibilityHidden(!mainTitleHidden)
+                    }
+                }
+            }""")
+toolbar_if(SRC / "Features/Shared/AppNavigationBarBackground.swift",
+    """                if compactWindowLayout && !player.showNowPlaying {
+                    ToolbarItem(placement: .principal) {
+                        Text(title)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                }""",
+    """                ToolbarItem(placement: .principal) {
+                    if compactWindowLayout && !player.showNowPlaying {
+                        Text(title)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                }""")
+
+# Layout protocol (iOS 16): PlaylistActionLayout -> plain HStack view.
+def patch_playlist_layout(s: str) -> str:
+    start = s.index("struct PlaylistSearchActionKey")
+    end = s.index("struct PlaylistDetailView")
+    replacement = '''/// iOS 15 stand-in for the Layout-based action bar: equal-share HStack.
+struct PlaylistActionLayout<Content: View>: View {
+    var spacing: CGFloat
+    private let content: Content
+    init(spacing: CGFloat, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+    var body: some View {
+        HStack(spacing: spacing) { content }
+            .frame(height: 44)
+    }
+}
+
+'''
+    return s[:start] + replacement + s[end:]
+patch_file(SRC / "Features/Detail/PlaylistDetailView.swift", patch_playlist_layout)
+
+# Layout protocol (iOS 16): RubyTextLayout -> measured frame view.
+def patch_ruby_layout(s: str) -> str:
+    start = s.index("private struct RubyTextLayout")
+    end = s.index("extension Font.Weight")
+    replacement = '''private struct RubyTextLayout<Content: View>: View {
+    private let box: AttributedBox
+    private let content: Content
+    @State private var width: CGFloat = 0
+    init(attributed: NSAttributedString, @ViewBuilder content: () -> Content) {
+        box = AttributedBox(attributed)
+        self.content = content()
+    }
+    var body: some View {
+        let fitted = RubyAttributedString.fittedSize(
+            box.string, width: width > 0 ? width : .greatestFiniteMagnitude)
+        content
+            .frame(height: ceil(fitted.height))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { width = proxy.size.width }
+                        .onChange(of: proxy.size.width) { width = $0 }
+                }
+            )
+    }
+}
+
+'''
+    return s[:start] + replacement + s[end:]
+patch_file(SRC / "DesignSystem/RubyText.swift", patch_ruby_layout)
+
+# UIViewRepresentable sizeThatFits(ProposedViewSize) is iOS 16: drop it;
+# KaraokeLineView gets intrinsic size via fixed frame at call sites is not
+# available, so rely on the view's own sizing (degraded row height risk).
+def drop_size_that_fits(s: str) -> str:
+    s = re.sub(r"\n[ ]+func sizeThatFits\(_ proposal: ProposedViewSize, (?:nsView|uiView): [^)]+\)[^\{]*\{(?:[^{}]|\{[^{}]*\})*\}\n",
+               "\n", s)
+    return s
+patch_file(SRC / "Features/Player/KaraokeLyricLine.swift", drop_size_that_fits)
+patch_file(SRC / "Features/Player/IOSSystemVolumeSlider.swift", drop_size_that_fits)
 
 # ---------------------------------------------------------------- error surface
 # CI logs need repo admin to read via API; emit the first compiler errors as
