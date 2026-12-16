@@ -903,12 +903,8 @@ fi
 rm -f "$err"
 exit $rc
 '''
-wrap_path = ROOT / "swiftc-wrap.sh"
-wrap_path.write_text(WRAPPER)
-wrap_path.chmod(0o755)
-patch_file(ROOT / "Sources/iOS&iPadOS/Config/Shared.xcconfig",
-           lambda s: s if "SWIFT_EXEC" in s else s + "\nSWIFT_EXEC = $(SRCROOT)/../swiftc-wrap.sh\n")
-print("wrote swiftc-wrap.sh + SWIFT_EXEC")
+# NOTE: SWIFT_EXEC wrapper broke the app target ("invalid driver name:
+# swiftc-wrap"); precheck annotations below are the error channel instead.
 
 print("patch_ios15: done")
 
