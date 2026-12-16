@@ -1240,6 +1240,191 @@ def _featured_card_shadow(s: str) -> str:
 
 patch_file(SRC / "Features/Home/FeaturedCard.swift", _featured_card_shadow)
 
+# ------------------------------------------- search platform scope picker
+# Screenshot 2026-12-16: with ~9 plugin platforms installed, the segmented
+# scope picker squeezes every platform name to ".../A.../S.../Y..." and its
+# intrinsic width stretches the whole results column past the screen edge
+# (song rows clipped on the right). A segmented control cannot scroll, so
+# replace it with a horizontally scrolling chip row: full platform names,
+# page width stays the screen width. Plain ScrollView, not
+# ScenePreservingScrollView: the latter's iOS<17 fingerTouchClearance would
+# overlay the keyword chips above and swallow their taps.
+def _search_scope_chips(s: str) -> str:
+    old = """    private var scopePicker: some View {
+        Picker("", selection: $session.scope) {
+            Text("综合").tag(SearchSession.Scope.all)
+            ForEach(mode.searchProviders) { provider in
+                Text(provider.shortName).tag(SearchSession.Scope.platform(provider))
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .accessibilityIdentifier("searchScopePicker")
+    }"""
+    new = """    private var scopePicker: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                scopeChip(title: "综合", scope: .all)
+                ForEach(mode.searchProviders) { provider in
+                    scopeChip(title: provider.shortName, scope: .platform(provider))
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
+        .accessibilityIdentifier("searchScopePicker")
+    }
+
+    private func scopeChip(title: String, scope: SearchSession.Scope) -> some View {
+        let selected = session.scope == scope
+        return Button {
+            session.scope = scope
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .foregroundColor(selected ? .white : .primary)
+                .background(Capsule().fill(selected ? Theme.accent : Color.primary.opacity(0.08)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }"""
+    assert old in s, "SearchView scopePicker not found"
+    return s.replace(old, new)
+
+patch_file(SRC / "Features/Pages/SearchView.swift", _search_scope_chips)
+
+# ------------------------------------------- URL import prompts: sheet
+# Same iOS 15 alert-TextField problem as the plugin index add above, in the
+# two remaining URL entry points: custom-source online import (reported
+# 2026-12-16, no input appears) and install-plugin-from-URL. Replace both
+# alerts with sheets: manual TextField, paste-from-clipboard button, and
+# clipboard http(s) prefill when the prompt opens.
+def _custom_source_link_sheet(s: str) -> str:
+    s = s.replace(
+        """            Button {
+                presentation.link = ""
+                presentation.showsLinkPrompt = true
+            }""",
+        """            Button {
+                let clip = (Platform.pasteboardString ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                presentation.link = clip.hasPrefix("http") ? clip : ""
+                presentation.showsLinkPrompt = true
+            }""")
+    old_alert = """            .alert("在线导入", isPresented: $presentation.showsLinkPrompt) {
+                TextField("https://", text: $presentation.link)
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("导入") { presentation.importLink(presentation.link) }
+                Button("取消", role: .cancel) {}
+            }"""
+    new_sheet = """            .sheet(isPresented: $presentation.showsLinkPrompt) {
+                NavigationView {
+                    Form {
+                        Section {
+                            TextField("https://", text: $presentation.link)
+                                #if os(iOS)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .autocorrectionDisabled()
+                            Button("从剪切板粘贴") {
+                                if let clip = Platform.pasteboardString {
+                                    presentation.link = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            }
+                        }
+                        Section {
+                            Button("导入") {
+                                let value = presentation.link.trimmingCharacters(in: .whitespacesAndNewlines)
+                                presentation.showsLinkPrompt = false
+                                presentation.importLink(value)
+                            }
+                            .disabled(presentation.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("取消", role: .cancel) { presentation.showsLinkPrompt = false }
+                        }
+                    }
+                    .navigationTitle("在线导入")
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.inline)
+                    #endif
+                }
+            }"""
+    assert old_alert in s, "custom source link alert not found"
+    return s.replace(old_alert, new_sheet)
+
+patch_file(SRC / "Features/Pages/CustomSourcesSection.swift", _custom_source_link_sheet)
+
+def _plugin_link_sheet(s: str) -> str:
+    s = s.replace(
+        """                    Button {
+                        flow.link = ""
+                        flow.showsLinkPrompt = true
+                    }""",
+        """                    Button {
+                        let clip = (Platform.pasteboardString ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        flow.link = clip.hasPrefix("http") ? clip : ""
+                        flow.showsLinkPrompt = true
+                    }""")
+    old_alert = """            .alert("从网址安装插件", isPresented: $flow.showsLinkPrompt) {
+                TextField("https://…/plugin.codaplugin", text: $flow.link)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("取消", role: .cancel) {}
+                Button("读取") { flow.importLink() }
+            } message: {
+                Text("输入 .codaplugin 文件的 https 地址")
+            }"""
+    new_sheet = """            .sheet(isPresented: $flow.showsLinkPrompt) {
+                NavigationView {
+                    Form {
+                        Section {
+                            TextField("https://…/plugin.codaplugin", text: $flow.link)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                                #endif
+                                .autocorrectionDisabled()
+                            Button("从剪切板粘贴") {
+                                if let clip = Platform.pasteboardString {
+                                    flow.link = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            }
+                        } footer: {
+                            Text("输入 .codaplugin 文件的 https 地址")
+                        }
+                        Section {
+                            Button("读取") {
+                                flow.link = flow.link.trimmingCharacters(in: .whitespacesAndNewlines)
+                                flow.showsLinkPrompt = false
+                                flow.importLink()
+                            }
+                            .disabled(flow.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("取消", role: .cancel) { flow.showsLinkPrompt = false }
+                        }
+                    }
+                    .navigationTitle("从网址安装插件")
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.inline)
+                    #endif
+                }
+            }"""
+    assert old_alert in s, "plugin link alert not found"
+    return s.replace(old_alert, new_sheet)
+
+patch_file(SRC / "Features/Pages/Plugins/PluginsView.swift", _plugin_link_sheet)
+
 print("patch_ios15: done")
 
 # CI-only precheck: run the same xcodebuild here so compiler errors can be
