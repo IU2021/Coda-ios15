@@ -392,6 +392,7 @@ RENAMES = [
     # contentTransition degradations (unguarded sites only; guarded iOS 17
     # symbolEffect branch keeps the real API)
     (r"\.contentTransition\(\.numericText\(\)\)", ".compatNoop()"),
+    (r"\.contentTransition\(\.opacity\)", ".compatNoop()"),
     (r"\.contentTransition\(reduceMotion \? \.identity : \.opacity\)", ".compatNoop()"),
     # lineLimit reservesSpace is iOS 16+
     (r"\.lineLimit\((\d+), reservesSpace: [^)]+\)", r".lineLimit(\1)"),
@@ -518,5 +519,50 @@ def patch_report(s: str) -> str:
     return s
 
 patch_file(SRC / "Features/Pages/ListeningReportView.swift", patch_report)
+
+# PageFormStyle: LabeledContentStyle is iOS 16+; CompatLabeledContent rows
+# already carry their own layout, so drop the style and its modifier line.
+def patch_page_form(s: str) -> str:
+    s = s.replace("        .labeledContentStyle(PageFormLabeledContentStyle())\n", "")
+    s = re.sub(r"\nprivate struct PageFormLabeledContentStyle: LabeledContentStyle \{.*?\n\}\n",
+               "\n", s, flags=re.S)
+    assert "LabeledContentStyle" not in s, "LabeledContentStyle remains"
+    return s
+
+patch_file(SRC / "Features/Shared/PageFormStyle.swift", patch_page_form)
+
+# ---------------------------------------------------------------- error surface
+# CI logs need repo admin to read via API; emit the first compiler errors as
+# workflow-command annotations instead, which are readable via check-runs API.
+WRAPPER = r'''#!/bin/bash
+err=$(mktemp)
+"$(/usr/bin/xcrun -f swiftc)" "$@" 2>"$err"
+rc=$?
+cat "$err" >&2
+if [ $rc -ne 0 ] && grep -q "error:" "$err"; then
+  python3 - "$err" <<'PYEOF'
+import fcntl, pathlib, sys
+counter = pathlib.Path("/tmp/coda-ann-count")
+lock = open("/tmp/coda-ann.lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+n = int(counter.read_text()) if counter.exists() else 0
+lines = [l for l in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines() if "error:" in l]
+for line in lines:
+    if n >= 9:
+        break
+    print("::error::" + line.replace("%", "%25").replace("\r", "%0D")[:500])
+    n += 1
+counter.write_text(str(n))
+PYEOF
+fi
+rm -f "$err"
+exit $rc
+'''
+wrap_path = ROOT / "swiftc-wrap.sh"
+wrap_path.write_text(WRAPPER)
+wrap_path.chmod(0o755)
+patch_file(ROOT / "Sources/iOS&iPadOS/Config/Shared.xcconfig",
+           lambda s: s if "SWIFT_EXEC" in s else s + "\nSWIFT_EXEC = $(SRCROOT)/../swiftc-wrap.sh\n")
+print("wrote swiftc-wrap.sh + SWIFT_EXEC")
 
 print("patch_ios15: done")
