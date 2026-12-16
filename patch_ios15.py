@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Patch Wow-CaiCai/Coda v0.1.7 sources for iOS 15 deployment.
+
+Run from the Coda-ios15 repo root with the cloned upstream as argv[1]
+(default: ./upstream). Idempotent-ish: intended for a fresh clone each CI run.
+
+What this does (features cut / degraded on iOS 15, by design):
+- Deployment target 16.0 -> 15.0 (Package.swift, Shared.xcconfig, project.yml).
+- NavigationStack/navigationDestination/NavigationLink(value:) -> NavigationView
+  based compat stack; value links push DestinationPageView directly, programmatic
+  path pushes use hidden isActive links. Mixing both in one stack is the main
+  runtime risk to test on device.
+- Swift.Duration / ContinuousClock (iOS 16) -> shadow types in-module backed by
+  DispatchTime / Task.sleep(nanoseconds:).
+- ImageRenderer (iOS 16) -> UIHostingController snapshot renderer.
+- ViewThatFits -> width-threshold two-candidate picker.
+- LabeledContent / ShareLink -> compat equivalents (share via activity sheet).
+- Charts trend chart -> plain bar row (no axis labels).
+- No-op degradations: scrollContentBackground, scrollIndicators,
+  scrollDismissesKeyboard, toolbarBackground/ColorScheme, menuIndicator,
+  contentTransition (numeric/symbol), lineLimit reservesSpace.
+- presentationDetents -> UIKit sheet detents (.medium/.large; fixed height
+  becomes .medium), presentationDragIndicator via UIKit grabber.
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "upstream")
+SRC = ROOT / "Sources" / "Coda"
+
+def patch_file(path: pathlib.Path, fn) -> None:
+    if not path.exists():
+        print(f"WARN missing {path}")
+        return
+    s = path.read_text()
+    s2 = fn(s)
+    if s2 != s:
+        path.write_text(s2)
+        print(f"patched {path.relative_to(ROOT)}")
+
+# ---------------------------------------------------------------- deployment
+patch_file(ROOT / "Package.swift",
+           lambda s: s.replace('.iOS("16.0")', '.iOS("15.0")'))
+patch_file(ROOT / "Sources/iOS&iPadOS/Config/Shared.xcconfig",
+           lambda s: s.replace("IPHONEOS_DEPLOYMENT_TARGET = 16.0",
+                               "IPHONEOS_DEPLOYMENT_TARGET = 15.0"))
+patch_file(ROOT / "ios/project.yml",
+           lambda s: s.replace('iOS: "16.0"', 'iOS: "15.0"'))
+
+# ---------------------------------------------------------------- compat file
+COMPAT = r'''
+// iOS 15 compatibility shims (added by patch_ios15.py; upstream targets iOS 16+)
+import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+// MARK: - Duration / ContinuousClock (Swift stdlib versions are iOS 16+)
+
+struct Duration: Hashable, Comparable, Sendable, Codable {
+    var secondsValue: Double
+    init(secondsValue: Double) { self.secondsValue = secondsValue }
+    static let zero = Duration(secondsValue: 0)
+    static func seconds(_ value: Double) -> Duration { Duration(secondsValue: value) }
+    static func seconds(_ value: Int) -> Duration { Duration(secondsValue: Double(value)) }
+    static func milliseconds(_ value: Double) -> Duration { Duration(secondsValue: value / 1_000) }
+    static func milliseconds(_ value: Int) -> Duration { Duration(secondsValue: Double(value) / 1_000) }
+    static func microseconds(_ value: Double) -> Duration { Duration(secondsValue: value / 1_000_000) }
+    static func microseconds(_ value: Int) -> Duration { Duration(secondsValue: Double(value) / 1_000_000) }
+    static func nanoseconds(_ value: Double) -> Duration { Duration(secondsValue: value / 1_000_000_000) }
+    var components: (seconds: Int64, attoseconds: Int64) {
+        let whole = Int64(secondsValue)
+        let frac = secondsValue - Double(whole)
+        return (whole, Int64(frac * 1e18))
+    }
+    static func + (a: Duration, b: Duration) -> Duration { Duration(secondsValue: a.secondsValue + b.secondsValue) }
+    static func - (a: Duration, b: Duration) -> Duration { Duration(secondsValue: a.secondsValue - b.secondsValue) }
+    static func += (a: inout Duration, b: Duration) { a.secondsValue += b.secondsValue }
+    static func -= (a: inout Duration, b: Duration) { a.secondsValue -= b.secondsValue }
+    static prefix func - (a: Duration) -> Duration { Duration(secondsValue: -a.secondsValue) }
+    static func * (a: Duration, b: Double) -> Duration { Duration(secondsValue: a.secondsValue * b) }
+    static func / (a: Duration, b: Double) -> Duration { Duration(secondsValue: a.secondsValue / b) }
+    static func < (a: Duration, b: Duration) -> Bool { a.secondsValue < b.secondsValue }
+}
+
+struct ContinuousClock: Sendable {
+    struct Instant: Hashable, Comparable, Sendable {
+        var uptimeNanoseconds: UInt64
+        static var now: Instant { Instant(uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds) }
+        func duration(to other: Instant) -> Duration {
+            Duration(secondsValue: (Double(other.uptimeNanoseconds) - Double(uptimeNanoseconds)) / 1e9)
+        }
+        func advanced(by duration: Duration) -> Instant {
+            let delta = Int64(duration.secondsValue * 1e9)
+            return Instant(uptimeNanoseconds: UInt64(max(0, Int64(uptimeNanoseconds) + delta)))
+        }
+        static func + (a: Instant, b: Duration) -> Instant { a.advanced(by: b) }
+        static func - (a: Instant, b: Instant) -> Duration { b.duration(to: a) }
+        static func < (a: Instant, b: Instant) -> Bool { a.uptimeNanoseconds < b.uptimeNanoseconds }
+    }
+    var now: Instant { Instant.now }
+    static var now: Instant { Instant.now }
+    static var continuous: ContinuousClock { ContinuousClock() }
+    init() {}
+}
+
+extension Task where Success == Never, Failure == Never {
+    static func sleep(for duration: Duration) async throws {
+        let ns = UInt64(max(0, duration.secondsValue) * 1e9)
+        try await Task.sleep(nanoseconds: ns)
+    }
+    static func sleep(until instant: ContinuousClock.Instant, clock: ContinuousClock) async throws {
+        let remaining = ContinuousClock.Instant.now.duration(to: instant)
+        if remaining > .zero { try await sleep(for: remaining) }
+    }
+}
+
+// MARK: - Navigation (NavigationStack is iOS 16+)
+
+struct DestinationPageView: View {
+    let destination: Destination
+    var body: some View {
+        Color.clear.modifier(DestinationsModifier(destination: destination))
+    }
+}
+
+struct CompatDestinationLink<Label: View>: View {
+    let destination: Destination
+    private let label: Label
+    init(destination: Destination, @ViewBuilder label: () -> Label) {
+        self.destination = destination
+        self.label = label()
+    }
+    var body: some View {
+        NavigationLink(destination: DestinationPageView(destination: destination)) { label }
+    }
+}
+
+struct CompatNavigationStack<Content: View>: View {
+    private let content: Content
+    private let path: Binding<[Destination]>?
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+        self.path = nil
+    }
+    init(path: Binding<[Destination]>, @ViewBuilder content: () -> Content) {
+        self.content = content()
+        self.path = path
+    }
+    var body: some View {
+        NavigationView {
+            content.background(hiddenPathLinks)
+        }
+        .navigationViewStyle(.stack)
+    }
+    @ViewBuilder
+    private var hiddenPathLinks: some View {
+        if let path {
+            ForEach(Array(path.wrappedValue.enumerated()), id: \.offset) { index, destination in
+                NavigationLink(
+                    destination: DestinationPageView(destination: destination),
+                    isActive: Binding(
+                        get: { index < path.wrappedValue.count },
+                        set: { active in
+                            if !active, index < path.wrappedValue.count {
+                                path.wrappedValue.removeSubrange(index...)
+                            }
+                        }
+                    )
+                ) { EmptyView() }
+                .hidden()
+            }
+        }
+    }
+}
+
+// MARK: - ImageRenderer (iOS 16+)
+
+@MainActor
+final class CompatImageRenderer<Content: View> {
+    private let content: Content
+    var scale: CGFloat = 1
+    init(content: Content) { self.content = content }
+    #if os(iOS)
+    var uiImage: UIImage? {
+        let host = UIHostingController(rootView: content)
+        host.view.backgroundColor = .clear
+        let size = host.sizeThatFits(in: CGSize(width: 4096, height: 4096))
+        guard size.width > 0, size.height > 0 else { return nil }
+        host.view.frame = CGRect(origin: .zero, size: size)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
+    }
+    var cgImage: CGImage? { uiImage?.cgImage }
+    #else
+    var nsImage: NSImage? { nil }
+    var cgImage: CGImage? { nil }
+    #endif
+}
+
+// MARK: - ViewThatFits (iOS 16+): width-threshold two-candidate picker
+
+struct CompatViewThatFits<A: View, B: View>: View {
+    private let first: A
+    private let second: B
+    @State private var width: CGFloat = 0
+    init(in axes: Axis.Set, @ViewBuilder content: () -> TupleView<(A, B)>) {
+        let tuple = content().value
+        first = tuple.0
+        second = tuple.1
+    }
+    var body: some View {
+        Group {
+            if width == 0 || width >= 430 { first } else { second }
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { width = proxy.size.width }
+                    .onChange(of: proxy.size.width) { width = $0 }
+            }
+        )
+    }
+}
+
+// MARK: - LabeledContent (iOS 16+)
+
+struct CompatLabeledContent<Label: View, Content: View>: View {
+    private let label: Label
+    private let content: Content
+    init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+        self.content = content()
+        self.label = label()
+    }
+    init(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) where Label == Text {
+        self.label = Text(title)
+        self.content = content()
+    }
+    init(_ title: LocalizedStringKey, value: String) where Label == Text, Content == Text {
+        self.label = Text(title)
+        self.content = Text(verbatim: value)
+    }
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            label
+            Spacer(minLength: 12)
+            content.foregroundColor(.secondary).multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+// MARK: - ShareLink (iOS 16+)
+
+#if os(iOS)
+struct CompatActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+#endif
+
+struct CompatShareLink<Label: View>: View {
+    private let item: Any
+    private let label: Label
+    @State private var presented = false
+    init(item: URL, @ViewBuilder label: () -> Label) {
+        self.item = item
+        self.label = label()
+    }
+    #if os(iOS)
+    init(item: UIImage, @ViewBuilder label: () -> Label) {
+        self.item = item
+        self.label = label()
+    }
+    #endif
+    var body: some View {
+        Button { presented = true } label: { label }
+            #if os(iOS)
+            .sheet(isPresented: $presented) { CompatActivityView(items: [item]) }
+            #endif
+    }
+}
+
+// MARK: - Sheet detents via UIKit (SwiftUI presentationDetents is iOS 16+)
+
+#if os(iOS)
+private struct CompatSheetDetents: UIViewControllerRepresentable {
+    let medium: Bool
+    let large: Bool
+    let grabber: Bool
+    func makeUIViewController(context: Context) -> UIViewController { UIViewController() }
+    func updateUIViewController(_ vc: UIViewController, context: Context) {
+        DispatchQueue.main.async {
+            guard let sheet = vc.sheetPresentationController else { return }
+            var detents: [UISheetPresentationController.Detent] = []
+            if medium { detents.append(.medium()) }
+            if large { detents.append(.large()) }
+            if !detents.isEmpty { sheet.detents = detents }
+            if grabber { sheet.prefersGrabberVisible = true }
+        }
+    }
+}
+#endif
+
+// MARK: - Modifier degradations
+
+extension View {
+    func compatNoop() -> some View { self }
+    func compatScrollContentBackground(_ visibility: CompatVisibility) -> some View { self }
+    func compatScrollIndicators(_ visibility: CompatScrollIndicatorVisibility) -> some View { self }
+    func compatScrollDismissesKeyboard(_ mode: CompatScrollDismissesKeyboardMode) -> some View { self }
+    func compatToolbarBackground(_ visibility: CompatVisibility, for bars: ToolbarPlacement...) -> some View { self }
+    func compatToolbarColorScheme(_ scheme: ColorScheme?, for bars: ToolbarPlacement...) -> some View { self }
+    func compatMenuIndicator(_ visibility: CompatVisibility) -> some View { self }
+    @ViewBuilder
+    func compatPresentationDetents(_ detents: [CompatDetent]) -> some View {
+        #if os(iOS)
+        background(CompatSheetDetents(
+            medium: detents.contains(.medium) || detents.contains(where: { if case .height = $0 { return true }; return false }),
+            large: detents.contains(.large),
+            grabber: false))
+        #else
+        self
+        #endif
+    }
+    @ViewBuilder
+    func compatPresentationDragIndicator(_ visibility: CompatVisibility) -> some View {
+        #if os(iOS)
+        background(CompatSheetDetents(medium: false, large: false, grabber: true))
+        #else
+        self
+        #endif
+    }
+    func compatOnGeometryChange<T: Equatable>(
+        for type: T.Type,
+        of transform: @escaping (GeometryProxy) -> T,
+        action: @escaping (T) -> Void
+    ) -> some View {
+        background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { action(transform(proxy)) }
+                    .onChange(of: transform(proxy)) { action($0) }
+            }
+        )
+    }
+}
+
+enum CompatVisibility { case hidden, visible, automatic }
+enum CompatScrollIndicatorVisibility { case never, automatic, visible, hidden }
+enum CompatScrollDismissesKeyboardMode { case automatic, immediately, interactively, never }
+
+enum CompatDetent: Equatable {
+    case medium
+    case large
+    case height(CGFloat)
+    case fraction(CGFloat)
+}
+'''
+(SRC / "IOS15Compat.swift").write_text(COMPAT.lstrip("\n"))
+print("wrote Sources/Coda/IOS15Compat.swift")
+
+# ---------------------------------------------------------------- global renames
+RENAMES = [
+    (r"\bNavigationStack(?=\s*\{|\s*\(path:)", "CompatNavigationStack"),
+    (r"NavigationLink\(value: (.+)\) \{", r"CompatDestinationLink(destination: \1) {"),
+    (r"\bViewThatFits\(", "CompatViewThatFits("),
+    (r"\bLabeledContent(?=\s*\{|\()", "CompatLabeledContent"),
+    (r"\bImageRenderer\(content:", "CompatImageRenderer(content:"),
+    (r"\.scrollContentBackground\(", ".compatScrollContentBackground("),
+    (r"\.scrollIndicators\(", ".compatScrollIndicators("),
+    (r"\.scrollDismissesKeyboard\(", ".compatScrollDismissesKeyboard("),
+    (r"\.toolbarBackground\(", ".compatToolbarBackground("),
+    (r"(?<![.a-zA-Z])toolbarBackground\(", "compatToolbarBackground("),
+    (r"\.toolbarColorScheme\(", ".compatToolbarColorScheme("),
+    (r"\.menuIndicator\(", ".compatMenuIndicator("),
+    (r"\.presentationDetents\(", ".compatPresentationDetents("),
+    (r"\.presentationDragIndicator\(", ".compatPresentationDragIndicator("),
+    (r"\.onGeometryChange\(", ".compatOnGeometryChange("),
+    # presentationDetents argument literals -> CompatDetent
+    (r"compatPresentationDetents\(\[\.medium, \.large\]\)",
+     "compatPresentationDetents([.medium, .large])"),
+    # contentTransition degradations (unguarded sites only; guarded iOS 17
+    # symbolEffect branch keeps the real API)
+    (r"\.contentTransition\(\.numericText\(\)\)", ".compatNoop()"),
+    (r"\.contentTransition\(reduceMotion \? \.identity : \.opacity\)", ".compatNoop()"),
+    # lineLimit reservesSpace is iOS 16+
+    (r"\.lineLimit\((\d+), reservesSpace: [^)]+\)", r".lineLimit(\1)"),
+    # Locale.Language is iOS 16+
+    (r"Locale\.current\.language\.languageCode\?\.identifier",
+     "Locale.current.languageCode"),
+]
+
+swift_files = [p for p in SRC.rglob("*.swift") if p.name != "IOS15Compat.swift"]
+for path in swift_files:
+    def apply(s, path=path):
+        for pattern, repl in RENAMES:
+            s = re.sub(pattern, repl, s)
+        return s
+    patch_file(path, apply)
+
+# ShareLink sites (URL form renames cleanly; image+preview form patched below)
+for path in swift_files:
+    patch_file(path, lambda s: re.sub(r"\bShareLink\(item: url\)", "CompatShareLink(item: url)", s))
+
+patch_file(SRC / "Features/Pages/ListeningReportShareCard.swift", lambda s: s.replace(
+    'ShareLink(item: picture, preview: SharePreview(String(localized: "我的听歌报告 · \\(label)"), image: picture)) {',
+    'CompatShareLink(item: image) {',
+))
+
+# ---------------------------------------------------------------- navigation core
+def patch_navigation(s: str) -> str:
+    s = s.replace(
+        """struct DestinationsModifier: ViewModifier {""",
+        """struct DestinationsModifier: ViewModifier {
+    var destination: Destination? = nil""",
+    )
+    old_body = """    func body(content: Content) -> some View {
+        content.navigationDestination(for: Destination.self) { destination in
+            ReplaceableDestination(destination: destination) { shown in
+                sizedDestinationView(for: shown)
+                    #if os(iOS)
+                    .environment(\\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
+                                                        path: [shown]))
+                    #endif
+            }
+            .id(destination)
+            .environment(\\.pushedDestination, destination)
+            .playerContentInset()
+            .appNavigationBarBackground()
+        }
+    }"""
+    new_body = """    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let destination {
+            ReplaceableDestination(destination: destination) { shown in
+                sizedDestinationView(for: shown)
+                    #if os(iOS)
+                    .environment(\\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
+                                                        path: [shown]))
+                    #endif
+            }
+            .id(destination)
+            .environment(\\.pushedDestination, destination)
+            .playerContentInset()
+            .appNavigationBarBackground()
+        } else {
+            content
+        }
+    }"""
+    assert old_body in s, "DestinationsModifier body not found"
+    return s.replace(old_body, new_body)
+
+patch_file(SRC / "Features/Navigation.swift", patch_navigation)
+
+# LibraryView settings sheet: drop navigationDestination registration
+# (value links now push DestinationPageView directly)
+def patch_library(s: str) -> str:
+    old = """                    .navigationDestination(for: Destination.self) { destination in
+                        // Settings only links to its own pages; the rest goes through openDestination below.
+                        if case .settings(let page) = destination { SettingsPageView(page: page) }
+                    }
+"""
+    assert old in s, "LibraryView navigationDestination not found"
+    return s.replace(old, "")
+
+patch_file(SRC / "Features/Pages/LibraryView.swift", patch_library)
+
+# ---------------------------------------------------------------- Charts -> bars
+def patch_report(s: str) -> str:
+    s = s.replace("import Charts\n", "")
+    old = """                    Chart(report.buckets) { bucket in
+                        BarMark(x: .value("时间", bucket.start, unit: unit),
+                                y: .value("分钟", bucket.seconds / 60))
+                            .foregroundStyle(bucket.id == peak?.id
+                                             ? AnyShapeStyle(Theme.accentGradient)
+                                             : AnyShapeStyle(Theme.accent.opacity(0.4)))
+                            .cornerRadius(4)
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .leading) { value in
+                            AxisGridLine().foregroundStyle(.quaternary)
+                            AxisValueLabel { if let minutes = value.as(Double.self) { Text("\\(Int(minutes))") } }
+                        }
+                    }
+                    .chartXAxis {
+                        AxisMarks(values: axisValues) { _ in
+                            AxisValueLabel(format: format)
+                        }
+                    }
+                    .frame(height: 180)"""
+    new = """                    HStack(alignment: .bottom, spacing: 3) {
+                        ForEach(report.buckets) { bucket in
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(bucket.id == peak?.id
+                                      ? AnyShapeStyle(Theme.accentGradient)
+                                      : AnyShapeStyle(Theme.accent.opacity(0.4)))
+                                .frame(height: max(2, 180 * bucket.seconds / max(1, peak?.seconds ?? 1)))
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .frame(height: 180, alignment: .bottom)"""
+    assert old in s, "Chart block not found"
+    s = s.replace(old, new)
+    # Charts-only helpers go away with the chart.
+    s = re.sub(r"\n    private var unit: Calendar\.Component \{.*?\n    \}\n", "\n", s, flags=re.S)
+    s = re.sub(r"\n    private var axisValues: AxisMarkValues \{.*?\n    \}\n", "\n", s, flags=re.S)
+    s = re.sub(r"\n    private var format: Date\.FormatStyle \{.*?\n    \}\n", "\n", s, flags=re.S)
+    return s
+
+patch_file(SRC / "Features/Pages/ListeningReportView.swift", patch_report)
+
+print("patch_ios15: done")
