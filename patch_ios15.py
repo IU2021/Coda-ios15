@@ -982,6 +982,190 @@ def _plugin_index_paste(s: str) -> str:
 
 patch_file(SRC / "Features/Pages/Plugins/PluginsView.swift", _plugin_index_paste)
 
+# ------------------------------------------- web sign-in crash hardening
+# Apple Music sign-in (music.apple.com in WKWebView) crashes on iOS 15.
+# Two iOS-15-specific hazards in the upstream flow:
+# 1. The sign-in page is a sheet, and the plugin web page is presented as a
+#    second sheet from inside it (`.sheet(isPresented:)` in
+#    PlatformLoginSheet). Sheet-on-sheet with an AnyView whose identity
+#    flips is a known iOS 15 SwiftUI crash area. Show the verification page
+#    inline in the sign-in sheet instead of presenting another sheet.
+# 2. PluginWebSession has no webViewWebContentProcessDidTerminate handler
+#    and no JS alert/confirm/prompt panels; music.apple.com is heavy and
+#    its Apple ID flow uses JS panels. Add reload-once recovery and panels.
+def _login_inline_verification(s: str) -> str:
+    old = """    var body: some View {
+        VStack(spacing: Theme.Spacing.section) {"""
+    new = """    var body: some View {
+        if let verification = login.verification {
+            verification
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+        VStack(spacing: Theme.Spacing.section) {"""
+    assert old in s, "PlatformLoginSheet body not found"
+    s = s.replace(old, new)
+    old_sheet = """        .onAppear { session.start(addsAccount: addsAccount) }
+        .qrLoginLifecycle(isPending: login.method == .qr && login.watchesForeground) { session.start(addsAccount: addsAccount) }
+        .sheet(isPresented: Binding(get: { login.verification != nil }, set: { if !$0 { login.cancelVerification() } })) {
+            login.verification
+        }
+    }"""
+    new_tail = """        .onAppear { session.start(addsAccount: addsAccount) }
+        .qrLoginLifecycle(isPending: login.method == .qr && login.watchesForeground) { session.start(addsAccount: addsAccount) }
+        }
+    }"""
+    assert old_sheet in s, "PlatformLoginSheet verification sheet not found"
+    return s.replace(old_sheet, new_tail)
+
+patch_file(SRC / "Features/Pages/PlatformLoginSheet.swift", _login_inline_verification)
+
+def _web_session_hardening(s: str) -> str:
+    s = s.replace(
+        "    private var cookieWatch: Task<Void, Never>?",
+        "    private var cookieWatch: Task<Void, Never>?\n    private var webContentReloads = 0")
+    anchor = "    // MARK: Cookies\n"
+    assert anchor in s, "PluginWebSession cookies mark not found"
+    addition = '''    /// The web content process died (heavy sign-in pages on older devices):
+    /// reload a couple of times, then fail the sign-in instead of leaving a
+    /// dead page that takes the app down with it.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard !finished else { return }
+        if webContentReloads < 2 {
+            webContentReloads += 1
+            webView.reload()
+        } else {
+            finish(.failure(PluginError.pageLost))
+        }
+    }
+
+    // JS panels: the Apple ID sign-in flow uses alert/confirm/prompt; with
+    // no WKUIDelegate implementation the page hangs on iOS 15.
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        #if os(iOS)
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in completionHandler() })
+        presentPanel(alert) { completionHandler() }
+        #else
+        completionHandler()
+        #endif
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        #if os(iOS)
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in completionHandler(true) })
+        presentPanel(alert) { completionHandler(false) }
+        #else
+        completionHandler(false)
+        #endif
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        #if os(iOS)
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        presentPanel(alert) { completionHandler(nil) }
+        #else
+        completionHandler(nil)
+        #endif
+    }
+
+    #if os(iOS)
+    /// Presents a JS panel; `fallback` runs only when nothing can present.
+    private func presentPanel(_ alert: UIAlertController, fallback: @escaping () -> Void) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = scene?.windows.first(where: \\.isKeyWindow) ?? scene?.windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        guard let top else { return fallback() }
+        top.present(alert, animated: true)
+    }
+    #endif
+
+'''
+    return s.replace(anchor, addition + anchor)
+
+patch_file(SRC / "Features/Pages/Plugins/PluginInterface.swift", _web_session_hardening)
+
+# ------------------------------------------- sync folder bookmark scope
+# Sync has no iCloud container entitlement (sideloaded/TrollStore builds
+# cannot carry one for someone else's container): the user picks an
+# iCloud Drive folder and the app keeps a bookmark. Upstream bookmarks the
+# sync subfolder it creates inside the picked folder; on iOS the security
+# scope belongs to the picked folder, so after relaunch resolving the
+# subfolder bookmark does not restore access and auto-sync never connects
+# ("重新连接" every launch). Bookmark the picked folder instead and
+# re-derive the sync subfolder on restore. Old subfolder bookmarks still
+# resolve: they contain repository.json, so they are used as-is.
+def _sync_bookmark_scope(s: str) -> str:
+    old = """            return try connectAuthorizedDirectory(root, connectionID: connectionID)
+        } catch {
+            disconnect()
+            throw error
+        }
+    }
+
+    func restore(bookmark: Data, connectionID: UUID) throws -> Data {"""
+    new = """            return try connectAuthorizedDirectory(root, bookmarkURL: selectedURL, connectionID: connectionID)
+        } catch {
+            disconnect()
+            throw error
+        }
+    }
+
+    func restore(bookmark: Data, connectionID: UUID) throws -> Data {"""
+    assert old in s, "SyncRepository connect tail not found"
+    s = s.replace(old, new)
+    old = """        if url.startAccessingSecurityScopedResource() { scopedURL = url }
+        do {
+            try checkDirectory(url)
+            return try connectAuthorizedDirectory(url, connectionID: connectionID)"""
+    new = """        if url.startAccessingSecurityScopedResource() { scopedURL = url }
+        do {
+            let containsRepository = FileManager.default.fileExists(
+                atPath: url.appendingPathComponent("repository.json").path
+            )
+            let root = containsRepository || url.lastPathComponent == CodaIdentity.syncDirectoryName
+                ? url : url.appendingPathComponent(CodaIdentity.syncDirectoryName, isDirectory: true)
+            try checkDirectory(root)
+            return try connectAuthorizedDirectory(root, bookmarkURL: url, connectionID: connectionID)"""
+    assert old in s, "SyncRepository restore body not found"
+    s = s.replace(old, new)
+    old = """    private func connectAuthorizedDirectory(_ root: URL, connectionID: UUID) throws -> Data {
+        try validateRepository(at: root)
+        let bookmark: Data
+        do {
+            #if os(macOS)
+            bookmark = try root.bookmarkData(options: .withSecurityScope)
+            #else
+            bookmark = try root.bookmarkData(options: .minimalBookmark)
+            #endif"""
+    new = """    private func connectAuthorizedDirectory(_ root: URL, bookmarkURL: URL, connectionID: UUID) throws -> Data {
+        try validateRepository(at: root)
+        let bookmark: Data
+        do {
+            #if os(macOS)
+            bookmark = try bookmarkURL.bookmarkData(options: .withSecurityScope)
+            #else
+            bookmark = try bookmarkURL.bookmarkData(options: .minimalBookmark)
+            #endif"""
+    assert old in s, "SyncRepository connectAuthorizedDirectory not found"
+    return s.replace(old, new)
+
+patch_file(SRC / "Core/Sync/SyncRepository.swift", _sync_bookmark_scope)
+
 print("patch_ios15: done")
 
 # CI-only precheck: run the same xcodebuild here so compiler errors can be
