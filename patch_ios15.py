@@ -179,12 +179,24 @@ struct CompatNavigationStack<Content: View>: View {
 // MARK: - ImageRenderer (iOS 16+)
 
 @MainActor
+private enum CompatRenderGuard { static var isRendering = false }
+
+@MainActor
 final class CompatImageRenderer<Content: View> {
     private let content: Content
     var scale: CGFloat = 1
     init(content: Content) { self.content = content }
     #if os(iOS)
     var uiImage: UIImage? {
+        // Several call sites are statics first touched from a view body while
+        // SwiftUI is mid-layout (e.g. FeaturedCardShadow inside a ScrollView).
+        // drawHierarchy(afterScreenUpdates: true) forces a CATransaction
+        // commit there, which re-enters layout of the main window and trips
+        // Swift exclusivity in LayoutComputer (crash 2026-12-16). Render the
+        // detached host's layer tree instead: no global commit, no re-entry.
+        guard !CompatRenderGuard.isRendering else { return nil }
+        CompatRenderGuard.isRendering = true
+        defer { CompatRenderGuard.isRendering = false }
         let host = UIHostingController(rootView: content)
         host.view.backgroundColor = .clear
         let size = host.sizeThatFits(in: CGSize(width: 4096, height: 4096))
@@ -195,8 +207,8 @@ final class CompatImageRenderer<Content: View> {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = false
-        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+            host.view.layer.render(in: renderer.cgContext)
         }
     }
     var cgImage: CGImage? { uiImage?.cgImage }
@@ -1165,6 +1177,68 @@ def _sync_bookmark_scope(s: str) -> str:
     return s.replace(old, new)
 
 patch_file(SRC / "Core/Sync/SyncRepository.swift", _sync_bookmark_scope)
+
+# ------------------------------------------- featured card shadow crash
+# Crash 2026-12-16 17:34 (iOS 15.4.1): FeaturedCard.body, evaluated during
+# ScrollView layout, first touches the FeaturedCardShadow static, which
+# synchronously rasterized a SwiftUI view via CompatImageRenderer.
+# drawHierarchy(afterScreenUpdates: true) committed a CATransaction and
+# re-entered main-window layout -> Swift exclusivity fatal in
+# LayoutComputer.EngineDelegate.sizeThatFits. The shadow geometry is fixed,
+# so draw it with CoreGraphics only; no SwiftUI hosting, no re-entry.
+# (CompatImageRenderer itself is also hardened to layer.render above.)
+def _featured_card_shadow(s: str) -> str:
+    if "import UIKit" not in s:
+        s = s.replace("import SwiftUI\n",
+                      "import SwiftUI\n#if os(iOS)\nimport UIKit\n#endif\n", 1)
+    old = """    static let image: Image? = {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
+        let renderer = CompatImageRenderer(content:
+            ZStack {
+                shape.fill(.black)
+                    .padding(1)
+                    .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
+                shape.fill(.black)
+                    .padding(1)
+                    .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                    .blendMode(.destinationOut)
+            }
+            .compositingGroup()
+            .padding(margin)
+        )
+        renderer.scale = 1
+        return renderer.cgImage.map { Image(decorative: $0, scale: 1) }
+    }()"""
+    new = """    static let image: Image? = {
+        #if os(iOS)
+        let size = CGSize(width: FeaturedCard.width + margin * 2,
+                          height: FeaturedCard.height + margin * 2)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+            let context = renderer.cgContext
+            let rect = CGRect(x: margin, y: margin,
+                              width: FeaturedCard.width, height: FeaturedCard.height)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: Theme.Radius.cover)
+            context.setShadow(offset: CGSize(width: 0, height: 5), blur: 10,
+                              color: UIColor.black.withAlphaComponent(0.14).cgColor)
+            UIColor.black.setFill()
+            path.fill()
+            context.setShadow(offset: .zero, blur: 0, color: nil)
+            context.setBlendMode(.destinationOut)
+            path.fill()
+        }
+        return rendered.cgImage.map { Image(decorative: $0, scale: 1) }
+        #else
+        return nil
+        #endif
+    }()"""
+    assert old in s, "FeaturedCardShadow image block not found"
+    return s.replace(old, new)
+
+patch_file(SRC / "Features/Home/FeaturedCard.swift", _featured_card_shadow)
 
 print("patch_ios15: done")
 
