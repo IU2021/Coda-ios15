@@ -1241,7 +1241,8 @@ def _featured_card_shadow(s: str) -> str:
 patch_file(SRC / "Features/Home/FeaturedCard.swift", _featured_card_shadow)
 
 # ------------------------------------------- search platform scope picker
-# Screenshot 2026-12-16: with ~9 plugin platforms installed, the segmented
+# Screenshot 2026-12-16 (run 11 lost to runner capacity, retriggered):
+# with ~9 plugin platforms installed, the segmented
 # scope picker squeezes every platform name to ".../A.../S.../Y..." and its
 # intrinsic width stretches the whole results column past the screen edge
 # (song rows clipped on the right). A segmented control cannot scroll, so
