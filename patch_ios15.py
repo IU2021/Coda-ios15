@@ -311,6 +311,27 @@ private struct CompatSheetDetents: UIViewControllerRepresentable {
 }
 #endif
 
+// Swift Regex is iOS 16+; NSRegularExpression stand-in for lyric parsers.
+struct CompatRegexMatch {
+    let groups: [String]
+    let range: Range<String.Index>
+}
+func compatRegexMatches(_ pattern: String, in text: String) -> [CompatRegexMatch] {
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+    let ns = text as NSString
+    return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { match in
+        guard let range = Range(match.range, in: text) else { return nil }
+        let groups = (0..<match.numberOfRanges).map { i -> String in
+            let r = match.range(at: i)
+            return r.location == NSNotFound ? "" : ns.substring(with: r)
+        }
+        return CompatRegexMatch(groups: groups, range: range)
+    }
+}
+func compatFirstMatch(_ pattern: String, in text: String) -> CompatRegexMatch? {
+    compatRegexMatches(pattern, in: text).first
+}
+
 // String(localized:) is iOS 16+; call sites are renamed to this.
 func compatLocalizedString(_ key: String) -> String {
     NSLocalizedString(key, comment: "")
@@ -542,6 +563,47 @@ def patch_page_form(s: str) -> str:
 
 patch_file(SRC / "Features/Shared/PageFormStyle.swift", patch_page_form)
 
+# Swift Regex (iOS 16+) in lyric parsers -> NSRegularExpression helper.
+def patch_alt_lyrics(s: str) -> str:
+    s = s.replace(
+        r'''guard let head = line.firstMatch(of: #/^\[(\d+),(\d+)\]/#), let start = Int(head.output.1) else { continue }''',
+        r'''guard let head = compatFirstMatch(#"^\[(\d+),(\d+)\]"#, in: line), let start = Int(head.groups[1]) else { continue }''')
+    s = s.replace(
+        r'''let words = line.matches(of: #/<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)/#)''',
+        r'''let words = compatRegexMatches(#"<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)"#, in: line)''')
+    s = s.replace("words.map { String($0.output.3) }", "words.map { $0.groups[3] }")
+    s = s.replace("guard let offset = Int(word.output.1)", "guard let offset = Int(word.groups[1])")
+    s = s.replace(r'''return "(\(start + offset),\(word.output.2),0)\(word.output.3)"''',
+                  r'''return "(\(start + offset),\(word.groups[2]),0)\(word.groups[3])"''')
+    s = s.replace(r'''yrc.append("[\(start),\(head.output.2)]\(timed.joined())")''',
+                  r'''yrc.append("[\(start),\(head.groups[2])]\(timed.joined())")''')
+    assert ".output." not in s and "firstMatch(of:" not in s, "regex remains in AlternativeLyricsAPI"
+    return s
+
+patch_file(SRC / "Core/API/Shared/AlternativeLyricsAPI.swift", patch_alt_lyrics)
+
+def patch_lyric_decryption(s: str) -> str:
+    s = s.replace(
+        r'''content.firstMatch(of: #/\[kuwo:([0-7]+)\]/#).flatMap { Int($0.output.1, radix: 8) } ?? 11''',
+        r'''compatFirstMatch(#"\[kuwo:([0-7]+)\]"#, in: content).flatMap { Int($0.groups[1], radix: 8) } ?? 11''')
+    s = s.replace(
+        r'''guard let head = line.firstMatch(of: #/^\[(\d+):(\d+(?:\.\d+)?)\]/#),
+                  let minutes = Int(head.output.1), let seconds = Double(head.output.2) else { continue }''',
+        r'''guard let head = compatFirstMatch(#"^\[(\d+):(\d+(?:\.\d+)?)\]"#, in: line),
+                  let minutes = Int(head.groups[1]), let seconds = Double(head.groups[2]) else { continue }''')
+    s = s.replace(
+        r'''let words = body.matches(of: #/<(-?\d+),(-?\d+)>([^<]*)/#)''',
+        r'''let words = compatRegexMatches(#"<(-?\d+),(-?\d+)>([^<]*)"#, in: body)''')
+    s = s.replace("words.map { String($0.output.3) }", "words.map { $0.groups[3] }")
+    s = s.replace("guard let a = Int(word.output.1), let b = Int(word.output.2),",
+                  "guard let a = Int(word.groups[1]), let b = Int(word.groups[2]),")
+    s = s.replace(r'''timed.append("(\(start + timing.start),\(timing.duration),0)\(word.output.3)")''',
+                  r'''timed.append("(\(start + timing.start),\(timing.duration),0)\(word.groups[3])")''')
+    assert ".output." not in s and "firstMatch(of:" not in s, "regex remains in LyricDecryption"
+    return s
+
+patch_file(SRC / "Core/Decryption/LyricDecryption.swift", patch_lyric_decryption)
+
 # TextField axis: is iOS 16+
 patch_file(SRC / "Features/Player/SongCommentsColumn.swift",
            lambda s: s.replace('text: $model.draft, axis: .vertical', 'text: $model.draft'))
@@ -606,5 +668,8 @@ if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("CODA_SKIP_
         if "error:" in line and line not in errors:
             errors.append(line)
     print(f"precheck exit={proc.returncode} unique_errors={len(errors)}")
-    for line in errors[:9]:
-        print("::error::" + line.replace("%", "%25").replace("\r", "%0D")[:500])
+    # Shorten paths and pack many errors per annotation (10/step cap).
+    short = [line.split("/upstream/")[-1] for line in errors]
+    for i in range(0, min(len(short), 90), 10):
+        chunk = "%0A".join(short[i:i + 10])
+        print("::error::" + chunk.replace("%", "%25").replace("%250A", "%0A")[:4000])
