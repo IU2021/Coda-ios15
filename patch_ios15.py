@@ -906,6 +906,82 @@ exit $rc
 # NOTE: SWIFT_EXEC wrapper broke the app target ("invalid driver name:
 # swiftc-wrap"); precheck annotations below are the error channel instead.
 
+
+# ------------------------------------------------- plugin index add: paste
+# Upstream uses .alert with a TextField; on iOS 15 the alert text field does
+# not offer paste, and there is no other way to enter the address. Replace
+# with a sheet: manual TextField + explicit paste-from-clipboard button, and
+# prefill from the clipboard when it holds an http(s) link.
+def _plugin_index_paste(s: str) -> str:
+    s = s.replace(
+        """                    Button {
+                        address = ""
+                        showsAdd = true
+                    }""",
+        """                    Button {
+                        let clip = (Platform.pasteboardString ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        address = clip.hasPrefix("http") ? clip : ""
+                        showsAdd = true
+                    }""")
+    old_alert = """        .alert("添加插件源", isPresented: $showsAdd) {
+            TextField("https://…/index.json", text: $address)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+                .autocorrectionDisabled()
+            Button("取消", role: .cancel) {}
+            Button("添加") {
+                let value = address
+                isAdding = true
+                Task {
+                    defer { isAdding = false }
+                    do { try await manager.addIndex(value) } catch { self.error = error.localizedDescription }
+                }
+            }
+        }"""
+    new_sheet = """        .sheet(isPresented: $showsAdd) {
+            NavigationView {
+                Form {
+                    Section {
+                        TextField("https://…/index.json", text: $address)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            #endif
+                            .autocorrectionDisabled()
+                        Button("从剪切板粘贴") {
+                            if let clip = Platform.pasteboardString {
+                                address = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        }
+                    }
+                    Section {
+                        Button("添加") {
+                            let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                            showsAdd = false
+                            isAdding = true
+                            Task {
+                                defer { isAdding = false }
+                                do { try await manager.addIndex(value) } catch { self.error = error.localizedDescription }
+                            }
+                        }
+                        .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("取消", role: .cancel) { showsAdd = false }
+                    }
+                }
+                .navigationTitle("添加插件源")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+            }
+        }"""
+    assert old_alert in s, "plugin index alert block not found"
+    return s.replace(old_alert, new_sheet)
+
+patch_file(SRC / "Features/Pages/Plugins/PluginsView.swift", _plugin_index_paste)
+
 print("patch_ios15: done")
 
 # CI-only precheck: run the same xcodebuild here so compiler errors can be
