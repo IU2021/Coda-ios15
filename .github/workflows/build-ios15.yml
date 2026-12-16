@@ -1,0 +1,88 @@
+name: Build Coda iOS15 IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - patch_ios15.py
+      - .github/workflows/build-ios15.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Clone upstream Coda v0.1.7
+        run: |
+          set -e
+          git clone --depth 1 --branch v0.1.7 https://github.com/Wow-CaiCai/Coda.git upstream
+          git -C upstream describe --tags
+
+      - name: Patch for iOS 15
+        run: python3 patch_ios15.py upstream
+
+      - name: Check pinned Xcode
+        run: |
+          if [ -d "$DEVELOPER_DIR" ]; then
+            echo "Using pinned Xcode: $DEVELOPER_DIR"
+          else
+            echo "Pinned Xcode not on runner, falling back to default:"
+            ls /Applications | grep -i xcode || true
+            echo "DEVELOPER_DIR=" >> "$GITHUB_ENV"
+            unset DEVELOPER_DIR
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Build unsigned iOS app
+        run: |
+          set -o pipefail
+          cd upstream
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=0.1.7 CURRENT_PROJECT_VERSION=19 \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -n 50
+
+      - name: Surface build errors
+        if: failure()
+        run: |
+          echo "===== error lines ====="
+          grep -E "error:|BUILD FAILED" "$RUNNER_TEMP/build.log" | head -n 100 || true
+          echo "===== last 100 lines ====="
+          tail -n 100 "$RUNNER_TEMP/build.log" || true
+
+      - name: Package and verify IPA
+        run: |
+          set -e
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          test -f "$APP/CodaIOS"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          MIN_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
+          echo "MinimumOSVersion=$MIN_OS"
+          test "$MIN_OS" = "15.0"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Coda-0.1.7-iOS15-unsigned.ipa Payload
+          ls -lh Coda-0.1.7-iOS15-unsigned.ipa
+          unzip -l Coda-0.1.7-iOS15-unsigned.ipa | head -n 20
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-ios15-unsigned
+          path: Coda-0.1.7-iOS15-unsigned.ipa
+          retention-days: 14
