@@ -311,6 +311,11 @@ private struct CompatSheetDetents: UIViewControllerRepresentable {
 }
 #endif
 
+// String(localized:) is iOS 16+; call sites are renamed to this.
+func compatLocalizedString(_ key: String) -> String {
+    NSLocalizedString(key, comment: "")
+}
+
 // MARK: - Modifier degradations
 
 extension View {
@@ -396,6 +401,12 @@ RENAMES = [
     (r"\.contentTransition\(reduceMotion \? \.identity : \.opacity\)", ".compatNoop()"),
     # lineLimit reservesSpace is iOS 16+
     (r"\.lineLimit\((\d+), reservesSpace: [^)]+\)", r".lineLimit(\1)"),
+    # String(localized:) is iOS 16+
+    (r"String\(localized: ", "compatLocalizedString("),
+    # grouped form style is iOS 16+; iOS 15 default form is grouped-like
+    (r"\.formStyle\(\.grouped\)", ".compatNoop()"),
+    # lineLimit range form is iOS 16+
+    (r"\.lineLimit\(\d+\.\.\.(\d+)\)", r".lineLimit(\1)"),
     # Locale.Language is iOS 16+
     (r"Locale\.current\.language\.languageCode\?\.identifier",
      "Locale.current.languageCode"),
@@ -531,6 +542,10 @@ def patch_page_form(s: str) -> str:
 
 patch_file(SRC / "Features/Shared/PageFormStyle.swift", patch_page_form)
 
+# TextField axis: is iOS 16+
+patch_file(SRC / "Features/Player/SongCommentsColumn.swift",
+           lambda s: s.replace('text: $model.draft, axis: .vertical', 'text: $model.draft'))
+
 # ---------------------------------------------------------------- error surface
 # CI logs need repo admin to read via API; emit the first compiler errors as
 # workflow-command annotations instead, which are readable via check-runs API.
@@ -566,3 +581,30 @@ patch_file(ROOT / "Sources/iOS&iPadOS/Config/Shared.xcconfig",
 print("wrote swiftc-wrap.sh + SWIFT_EXEC")
 
 print("patch_ios15: done")
+
+# CI-only precheck: run the same xcodebuild here so compiler errors can be
+# emitted as ::error:: annotations (readable via check-runs API; raw logs
+# need repo admin). The workflow's own build step then repeats the build,
+# reusing derived data is not possible across steps' temp dirs, so this
+# roughly doubles CI time while iterating. Remove once green.
+import os
+import subprocess
+if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("CODA_SKIP_PRECHECK"):
+    env = dict(os.environ)
+    env.setdefault("DEVELOPER_DIR", "/Applications/Xcode_26.3.app/Contents/Developer")
+    if not pathlib.Path(env["DEVELOPER_DIR"]).exists():
+        env.pop("DEVELOPER_DIR", None)
+    proc = subprocess.run(
+        ["xcodebuild", "-workspace", "ios/CodaIOS.xcworkspace", "-scheme", "CodaIOS",
+         "-configuration", "Release", "-destination", "generic/platform=iOS",
+         "-derivedDataPath", "/tmp/coda-precheck-dd",
+         "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+         "MARKETING_VERSION=0.1.7", "CURRENT_PROJECT_VERSION=19", "build"],
+        cwd=ROOT, env=env, capture_output=True, text=True)
+    errors = []
+    for line in (proc.stdout + proc.stderr).splitlines():
+        if "error:" in line and line not in errors:
+            errors.append(line)
+    print(f"precheck exit={proc.returncode} unique_errors={len(errors)}")
+    for line in errors[:9]:
+        print("::error::" + line.replace("%", "%25").replace("\r", "%0D")[:500])
