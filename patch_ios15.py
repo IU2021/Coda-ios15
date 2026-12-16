@@ -324,6 +324,11 @@ final class OSAllocatedUnfairLock<State>: @unchecked Sendable {
     func withLockUnchecked<R>(_ body: (inout State) throws -> R) rethrows -> R {
         try withLock(body)
     }
+    func withLockIfAvailable<R>(_ body: (inout State) throws -> R) rethrows -> R? {
+        guard nsLock.try() else { return nil }
+        defer { nsLock.unlock() }
+        return try body(&state)
+    }
 }
 extension OSAllocatedUnfairLock where State == Void {
     convenience init() { self.init(initialState: ()) }
@@ -863,6 +868,13 @@ def drop_size_that_fits(s: str) -> str:
     return s
 patch_file(SRC / "Features/Player/KaraokeLyricLine.swift", drop_size_that_fits)
 patch_file(SRC / "Features/Player/IOSSystemVolumeSlider.swift", drop_size_that_fits)
+
+# CGPath.subtracting is iOS 16: even-odd fill cuts the note out instead.
+patch_file(SRC / "DesignSystem/LibraryStackIcon.swift", lambda s: s
+    .replace("return Path(stack.subtracting(note))",
+             "var combined = Path(stack)\n            combined.addPath(Path(note))\n            return combined")
+    .replace("GlyphShape().fill(Color.black)",
+             "GlyphShape().fill(Color.black, style: FillStyle(eoFill: true))"))
 
 # ---------------------------------------------------------------- error surface
 # CI logs need repo admin to read via API; emit the first compiler errors as
